@@ -403,12 +403,34 @@ async def owner_of(bot, conn):
         log.warning("connection lookup failed %s", ex)
         return None
 
-def enqueue(person, steps, conn):
+READ_WARNED = {"v": False}
+
+async def mark_read(app, conn, chat_id, message_id):
+    """Mark the person's message as read on the business account (Bot API readBusinessMessage, needs can_read_messages)."""
+    try:
+        async with httpx.AsyncClient(timeout=20) as c:
+            r = await c.post(f"https://api.telegram.org/bot{TOKEN}/readBusinessMessage",
+                             json={"business_connection_id": conn, "chat_id": chat_id, "message_id": message_id})
+        d = r.json()
+        if not d.get("ok"):
+            log.warning("mark read failed: %s", d.get("description"))
+            if not READ_WARNED["v"]:
+                READ_WARNED["v"] = True
+                for aid in ADMIN_IDS:
+                    try: await app.bot.send_message(aid, "⚠️ ما قدرت أعلّم الرسائل مقروءة: " + str(d.get("description")) +
+                                                    "\nتأكد بإعدادات Telegram Business > Chatbots أنك مفعّل \"قراءة الرسائل\" للبوت.")
+                    except TelegramError: pass
+    except Exception as ex:
+        log.warning("mark read error %s", type(ex).__name__)
+
+def enqueue(person, steps, conn, read_mid=None):
     base = max([time.time()] + [x["due"] for x in person.get("queue", [])])
     q = person.setdefault("queue", [])
-    for s in steps:
+    for i, s in enumerate(steps):
         base += s.get("delay", 0)
-        q.append({"due": base, "step": s, "conn": conn})
+        it = {"due": base, "step": s, "conn": conn}
+        if i == 0 and read_mid: it["read"] = read_mid
+        q.append(it)
 
 async def biz_msg(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     m = update.business_message
@@ -432,7 +454,7 @@ async def biz_msg(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     name = ((m.from_user.first_name or "") + (" @" + m.from_user.username if m.from_user.username else "")).strip()
     if p is None:
         p = DB["people"][cid] = {"name": name, "first": now, "last": now, "stop": False, "queue": []}
-        enqueue(p, DB["first"], conn)
+        enqueue(p, DB["first"], conn, m.message_id)
         save(); return
     p["last"] = now
     if p.get("stop"): save(); return
@@ -440,7 +462,7 @@ async def biz_msg(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if text:
         for r in DB["rules"]:
             if any(k and k in text for k in r["kw"]):
-                enqueue(p, r["steps"], conn); break
+                enqueue(p, r["steps"], conn, m.message_id); break
     save()
 
 async def sender_loop(app):
@@ -452,6 +474,8 @@ async def sender_loop(app):
             if not qd or p.get("stop"): continue
             while qd and qd[0]["due"] <= now and not p.get("stop"):
                 it = qd.pop(0)
+                if it.get("read"):
+                    await mark_read(app, it["conn"], int(cid), it["read"])
                 try:
                     msg = await send_step(app.bot, int(cid), it["step"], it["conn"])
                     SENT.add((int(cid), msg.message_id)); LASTSEND[int(cid)] = time.time()
