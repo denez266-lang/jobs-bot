@@ -451,12 +451,10 @@ async def biz_msg(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
     if not DB["on"] or not DB["conns"].get(conn, {}).get("en", True): return
     p = DB["people"].get(cid)
-    if not (p and p.get("stop")):
-        asyncio.create_task(mark_read(ctx.application, conn, m.chat.id, m.message_id))
     name = ((m.from_user.first_name or "") + (" @" + m.from_user.username if m.from_user.username else "")).strip()
     if p is None:
         p = DB["people"][cid] = {"name": name, "first": now, "last": now, "stop": False, "queue": []}
-        enqueue(p, DB["first"], conn)
+        enqueue(p, DB["first"], conn, m.message_id)
         save(); return
     p["last"] = now
     if p.get("stop"): save(); return
@@ -464,7 +462,7 @@ async def biz_msg(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if text:
         for r in DB["rules"]:
             if any(k and k in text for k in r["kw"]):
-                enqueue(p, r["steps"], conn); break
+                enqueue(p, r["steps"], conn, m.message_id); break
     save()
 
 async def sender_loop(app):
