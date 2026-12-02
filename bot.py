@@ -18,7 +18,7 @@ BACKUP_NAME = "autoreply-backup.json"
 H = ParseMode.HTML
 e = lambda s: html.escape(str(s or ""))
 
-DEFAULT = {"on": True, "first": [], "rules": [], "next_rule": 1, "people": {}, "conns": {}}
+DEFAULT = {"admins": [], "on": True, "first": [], "rules": [], "next_rule": 1, "people": {}, "conns": {}}
 lock = threading.Lock()
 DB = json.loads(json.dumps(DEFAULT))
 dirty = {"v": False, "last": 0.0}
@@ -48,7 +48,8 @@ def save():
         os.replace(tmp, DATA_FILE)
     dirty["v"] = True
 
-def is_admin(uid): return uid in ADMIN_IDS
+def is_owner(uid): return uid in ADMIN_IDS
+def is_admin(uid): return uid in ADMIN_IDS or uid in DB.get("admins", [])
 
 async def restore_from_admin(app):
     for aid in ADMIN_IDS:
@@ -165,14 +166,14 @@ def title_of(tg):
 
 
 # ---------- admin UI ----------
-def main_kb():
+def main_kb(uid=None):
     return M([
         [B(f"🥇 ردود أول رسالة ({len(DB['first'])})", callback_data="t:f")],
         [B(f"🔑 ردود حسب الكلمات ({len(DB['rules'])})", callback_data="rl")],
         [B("⏯️ الرد التلقائي: " + ("شغال ✅" if DB["on"] else "موقوف ❌"), callback_data="tg")],
         [B(f"👥 المحادثات ({len(DB['people'])})", callback_data="pl")],
         [B("💾 نسخة احتياطية الآن", callback_data="bk")],
-    ])
+    ] + ([[B(f"👮 الأدمنز ({len(DB['admins']) + len(ADMIN_IDS)})", callback_data="ad")]] if (uid is None or is_owner(uid)) else []))
 
 MAIN_TXT = ("⚙️ <b>لوحة الرد التلقائي</b>\n"
             "أول رسالة من أي شخص: يجيه ردود (🥇) بوقتها.\n"
@@ -182,7 +183,7 @@ MAIN_TXT = ("⚙️ <b>لوحة الرد التلقائي</b>\n"
 async def admin_cmd(update: Update, ctx):
     if not is_admin(update.effective_user.id): return
     ctx.user_data.pop("st", None)
-    await update.message.reply_text(MAIN_TXT, parse_mode=H, reply_markup=main_kb())
+    await update.message.reply_text(MAIN_TXT, parse_mode=H, reply_markup=main_kb(update.effective_user.id))
 
 async def start(update: Update, ctx):
     if is_admin(update.effective_user.id):
@@ -240,6 +241,18 @@ async def show_people(q):
     rows.append([B("🔙", callback_data="m")])
     await q.edit_message_text("\n".join(lines), parse_mode=H, reply_markup=M(rows))
 
+async def show_admins(q):
+    lines = ["👮 <b>الأدمنز</b>", "الأدمن يتحكم بكل شي بالبوت. بس انت (المالك) تضيف وتحذف.", ""]
+    rows = []
+    for a in sorted(ADMIN_IDS):
+        lines.append(f"• <code>{a}</code> (المالك)")
+    for a in DB["admins"]:
+        lines.append(f"• <code>{a}</code>")
+        rows.append([B(f"🗑️ حذف {a}", callback_data=f"ar:{a}")])
+    rows.insert(0, [B("➕ إضافة أدمن", callback_data="aa")])
+    rows.append([B("🔙", callback_data="m")])
+    await q.edit_message_text("\n".join(lines), parse_mode=H, reply_markup=M(rows))
+
 async def cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     if not is_admin(q.from_user.id):
@@ -249,10 +262,21 @@ async def cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     ud = ctx.user_data
     if d == "m":
         ud.pop("st", None)
-        await q.edit_message_text(MAIN_TXT, parse_mode=H, reply_markup=main_kb()); return
+        await q.edit_message_text(MAIN_TXT, parse_mode=H, reply_markup=main_kb(q.from_user.id)); return
+    if d in ("ad", "aa") or d.startswith("ar:"):
+        if not is_owner(q.from_user.id):
+            await q.answer("للمالك فقط", show_alert=True); return
+        if d == "aa":
+            ud["st"] = ("addadmin",)
+            await q.edit_message_text("➕ ارسل الآيدي الرقمي للأدمن الجديد، أو حوّل رسالة منه، أو شارك جهة الاتصال تبعه.\n(الآيدي يطلع من @userinfobot)",
+                                      reply_markup=M([[B("🔙", callback_data="ad")]])); return
+        if d.startswith("ar:"):
+            try: DB["admins"].remove(int(d[3:])); save()
+            except ValueError: pass
+        await show_admins(q); return
     if d == "tg":
         DB["on"] = not DB["on"]; save()
-        await q.edit_message_text(MAIN_TXT, parse_mode=H, reply_markup=main_kb()); return
+        await q.edit_message_text(MAIN_TXT, parse_mode=H, reply_markup=main_kb(q.from_user.id)); return
     if d == "bk":
         ok = await do_backup(ctx.application, force=True)
         await q.message.reply_text("✅ انحفظت النسخة." if ok else "❌ فشل الحفظ."); return
@@ -307,6 +331,22 @@ async def admin_input(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not st:
         await m.reply_text("اكتب /admin لفتح اللوحة."); return
     kind = st[0]
+    if kind == "addadmin":
+        if not is_owner(m.from_user.id):
+            ctx.user_data.pop("st", None); return
+        uid = None
+        fo = getattr(m, "forward_origin", None)
+        if fo is not None and getattr(fo, "sender_user", None): uid = fo.sender_user.id
+        elif m.contact and m.contact.user_id: uid = m.contact.user_id
+        elif m.text and m.text.strip().lstrip("-").isdigit(): uid = int(m.text.strip())
+        if not uid:
+            await m.reply_text("ما قدرت أحدد الآيدي. ارسل رقم الآيدي (أرقام فقط). اذا حوّلت رسالة وحسابه مخفي ما يطلع، استخدم الرقم."); return
+        if is_admin(uid):
+            await m.reply_text("هذا أدمن أصلاً.")
+        else:
+            DB["admins"].append(uid); save()
+            await m.reply_text(f"✅ انضاف أدمن: {uid}\nلازم هو يفتح البوت ويضغط Start مرة، بعدين يكتب /admin.")
+        ctx.user_data.pop("st", None); return
     if kind in ("newrule", "kw"):
         kws = [norm(x).strip() for x in re.split(r"[,،\n]", m.text or "") if x.strip()]
         if not kws:
