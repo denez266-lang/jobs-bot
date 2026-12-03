@@ -24,6 +24,8 @@ DB = json.loads(json.dumps(DEFAULT))
 dirty = {"v": False, "last": 0.0}
 SENT = set()          # (chat_id, message_id) sent by this bot through business connections
 LASTSEND = {}         # chat_id -> time of last bot send (echo guard)
+STATS = {"biz": 0, "sent": 0, "last_biz": 0.0, "boot": time.time()}
+DROPLOG = {}          # cid -> last time we logged a dropped message
 
 KIND = {"text": "📝 نص", "voice": "🎤 صوتية", "audio": "🎵 صوت", "photo": "🖼️ صورة", "video": "🎬 فيديو",
         "document": "📎 ملف", "video_note": "⭕ فيديو دائري", "animation": "🎞️ GIF"}
@@ -388,6 +390,7 @@ async def biz_conn(update: Update, ctx):
     bc = update.business_connection
     if not bc: return
     DB["conns"][bc.id] = {"uid": bc.user.id, "chat": bc.user_chat_id, "en": bc.is_enabled}; save()
+    log.info("business connection %s user=%s enabled=%s", bc.id[-6:], bc.user.id, bc.is_enabled)
     if bc.user.id in ADMIN_IDS:
         try: await ctx.bot.send_message(bc.user_chat_id, "✅ تم ربط البوت بحسابك." if bc.is_enabled else "⏸️ انفصل البوت عن حسابك.")
         except TelegramError: pass
@@ -440,16 +443,30 @@ async def biz_msg(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if owner is None or m.from_user.is_bot: return
     cid = str(m.chat.id)
     now = time.time()
+    STATS["biz"] += 1; STATS["last_biz"] = now
+    kind = next((k for k in ("text","voice","audio","video_note","animation","photo","video","document","sticker") if getattr(m, k, None)), "other")
+    log.info("biz msg: chat=%s from=%s kind=%s mid=%s", cid, m.from_user.id, kind, m.message_id)
     if m.from_user.id == owner:
         # the owner wrote here: ignore the bot's own echoes, otherwise stop the bot for this person
         if (m.chat.id, m.message_id) in SENT or now - LASTSEND.get(m.chat.id, 0) < 6: return
         p = DB["people"].get(cid)
         if p and not p.get("stop"):
             p["stop"] = True; p["queue"] = []; save()
+            log.info("owner wrote in chat %s: bot stopped for this person", cid)
         elif not p:
             DB["people"][cid] = {"name": m.chat.first_name or "", "first": now, "last": now, "stop": True, "queue": []}; save()
+            log.info("owner wrote in chat %s: new person recorded as stopped", cid)
         return
-    if not DB["on"] or not DB["conns"].get(conn, {}).get("en", True): return
+    c = DB["conns"].get(conn)
+    if c and not c.get("en", True):
+        # a delivered business message proves the connection is live: heal the stale flag
+        c["en"] = True; save()
+        log.info("connection %s was stored disabled but delivered a message: re-enabled", conn[-6:])
+    if not DB["on"]:
+        if now - DROPLOG.get(cid, 0) > 600:
+            DROPLOG[cid] = now
+            log.info("biz msg dropped: bot is switched OFF in the admin panel")
+        return
     p = DB["people"].get(cid)
     name = ((m.from_user.first_name or "") + (" @" + m.from_user.username if m.from_user.username else "")).strip()
     if p is None:
@@ -457,7 +474,11 @@ async def biz_msg(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         enqueue(p, DB["first"], conn, m.message_id)
         save(); return
     p["last"] = now
-    if p.get("stop"): save(); return
+    if p.get("stop"):
+        if now - DROPLOG.get(cid, 0) > 600:
+            DROPLOG[cid] = now
+            log.info("biz msg dropped: chat %s is stopped (owner replied earlier)", cid)
+        save(); return
     text = norm(m.text or m.caption or "")
     if text:
         for r in DB["rules"]:
@@ -479,6 +500,8 @@ async def sender_loop(app):
                 try:
                     msg = await send_step(app.bot, int(cid), it["step"], it["conn"])
                     SENT.add((int(cid), msg.message_id)); LASTSEND[int(cid)] = time.time()
+                    STATS["sent"] += 1
+                    log.info("sent step to chat %s kind=%s", cid, it["step"].get("k"))
                 except TelegramError as ex:
                     log.warning("send failed %s", ex)
                     for aid in ADMIN_IDS:
@@ -500,6 +523,30 @@ async def ping_loop():
             try: await c.get(base + "/health")
             except Exception: pass
 
+async def status_text(app):
+    try:
+        wh = await app.bot.get_webhook_info()
+        whs = (f"{'مضبوط' if wh.url else 'غير مضبوط!'} | معلّق: {wh.pending_update_count}"
+               + (f" | آخر خطأ: {wh.last_error_message}" if wh.last_error_message else ""))
+    except TelegramError as ex:
+        whs = f"تعذر جلب حالة الويب هوك: {ex}"
+    conns = "، ".join(("فعّال" if v.get("en", True) else "معطّل") for v in DB["conns"].values()) or "لا يوجد"
+    ppl = DB["people"]
+    stopped = sum(1 for p in ppl.values() if p.get("stop"))
+    queued = sum(len(p.get("queue", [])) for p in ppl.values())
+    return ("📊 <b>حالة البوت</b>\n"
+            f"الرد التلقائي: {'يعمل ✅' if DB['on'] else 'مطفي ⛔ (من لوحة الأدمن)'}\n"
+            f"خطوات أول رسالة: {len(DB['first'])} | قواعد الكلمات: {len(DB['rules'])}\n"
+            f"أشخاص: {len(ppl)} (موقوفين {stopped}) | رسائل بالطابور: {queued}\n"
+            f"اتصال Business: {conns}\n"
+            f"رسائل وصلتني منذ التشغيل: {STATS['biz']} | ردود أرسلتها: {STATS['sent']}\n"
+            f"الويب هوك: {whs}")
+
+async def status_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    u = update.effective_user
+    if u and is_admin(u.id) and update.effective_chat and update.effective_chat.type == "private":
+        await update.message.reply_text(await status_text(ctx.application), parse_mode=H)
+
 async def on_error(update, ctx):
     log.error("handler error: %s", ctx.error)
 
@@ -511,10 +558,18 @@ async def post_init(app):
     asyncio.create_task(backup_loop(app))
     asyncio.create_task(sender_loop(app))
     asyncio.create_task(ping_loop())
-    log.info("autoreply started: first=%d rules=%d people=%d", len(DB["first"]), len(DB["rules"]), len(DB["people"]))
+    log.info("autoreply started: first=%d rules=%d people=%d on=%s", len(DB["first"]), len(DB["rules"]), len(DB["people"]), DB["on"])
+    try:
+        st = await status_text(app)
+        log.info("status: %s", st.replace("\n", " | "))
+        for aid in ADMIN_IDS:
+            try: await app.bot.send_message(aid, st, parse_mode=H)
+            except TelegramError: pass
+    except Exception as ex:
+        log.warning("startup status failed %s", type(ex).__name__)
 
 async def post_stop(app):
-    try: await asyncio.wait_for(do_backup(app), 20)
+    try: await asyncio.wait_for(do_backup(app, force=True), 20)
     except Exception as ex: log.warning("shutdown backup failed %s", type(ex).__name__)
 
 def main():
@@ -523,6 +578,7 @@ def main():
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("admin", admin_cmd))
     app.add_handler(CommandHandler("myid", myid))
+    app.add_handler(CommandHandler("status", status_cmd))
     app.add_handler(BusinessConnectionHandler(biz_conn))
     app.add_handler(MessageHandler(filters.UpdateType.BUSINESS_MESSAGE, biz_msg))
     app.add_error_handler(on_error)
